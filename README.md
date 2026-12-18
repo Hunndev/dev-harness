@@ -38,6 +38,14 @@ tests/test_hb_setup_fix_jest.py  프로그램의 테스트 (할 일의 준비 �
 tests/test_hb_setup_fix_baseline.py  프로그램의 테스트 (바탕 검사의 준비 데이터 정정, pytest 쪽)
 tests/test_hb_setup_fix_baseline_jest.py  프로그램의 테스트 (바탕 검사의 준비 데이터 정정, jest 쪽)
 tests/test_skills_setup_fix.py  문서의 테스트 (준비 데이터 정정)
+tests/test_hb_needs.py          프로그램의 테스트 (필요 권한 목록: 틀과 계획·평가·검수 단계)
+tests/test_hb_needs_dev.py      프로그램의 테스트 (필요 권한 목록: 개발 단계의 할 일별·역할별 목록, 부가 검사 항목)
+tests/test_hb_needs_claude.py   프로그램의 테스트 (필요 권한 목록: Claude Code 실행 옵션 표기, 받은 권한 대조)
+tests/test_skills_handoff.py    문서의 테스트 (권한 전달과 업무 전달 규칙)
+tests/test_hb_needs_claude_root.py  프로그램의 테스트 (필요 권한 목록: 맨 위 파일의 쓰기 규칙)
+tests/test_skills_handoff_fix.py    문서의 테스트 (개발을 처음 시작할 때의 순서와 실측 결과)
+tests/test_hb_needs_claude_glob.py  프로그램의 테스트 (필요 권한 목록: 글롭이 든 쓰기 경로는 규칙으로 내지 않음)
+tests/test_skills_handoff_glob.py   문서의 테스트 (글롭이 든 쓰기 규칙의 실측과 계획 문서의 안내)
 ```
 
 ## 쓰는 법 (Claude Code)
@@ -63,6 +71,21 @@ CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude --plugin-dir <이 폴더의 경로>
 ```
 
 Hermes Agent에서 쓰려면 [docs/hermes.md](docs/hermes.md)를, OpenClaw 같은 그 밖의 에이전트에서 쓰려면 [docs/other-agents.md](docs/other-agents.md)를 봅니다.
+
+## 세션을 띄우는 쪽의 규칙
+
+AI 세션을 실행 옵션으로 띄우고 권한을 그 옵션으로 줄 때 띄우는 쪽이 지키는 것입니다. 옵션에 넣는 법과 알려진 한계는 [docs/hermes.md](docs/hermes.md)에 있습니다.
+
+띄우기 전에 `hb.py needs --work <작업 이름> --stage plan|dev|eval|review [--task <번호>]`로 그 단계(개발은 할 일 하나)에 필요한 권한의 목록을 받습니다. `needs`는 검사를 돌리지 않고 아무것도 만들거나 고치지 않습니다. 개발 때 쓸 파이썬으로 부릅니다(목록의 명령에 그 파이썬과 `hb.py`의 경로가 글자 그대로 들어갑니다). 항목마다 누가(`who`), 무엇을(`kind`), 어디에 또는 어떤 명령으로(`target`), 왜(`why`) 필요한지를 냅니다. `--format claude`를 붙이면 같은 목록을 Claude Code의 실행 옵션에 넣을 글자로 냅니다: 쓸 도구 이름(`tools`), 허용 규칙(`allowed`), 규칙으로 적지 못한 항목과 이유(`unrendered`). 거기에 `--granted <규칙> ...`으로 실제로 줄 규칙을 주면 `allowed`와 글자 그대로 견줍니다. 빠진 규칙(`missing`)이 있어도, 필요 이상으로 준 규칙(`extra`)이 있어도 멈춥니다(`stop`). 꼭 맞을 때만 `ok`입니다.
+
+1. 세션을 띄우기 전에 `needs`로 목록을 받고 `--granted`로 대조해 `ok`일 때만 띄웁니다. 빠진 규칙이 있어도, 필요 이상으로 준 규칙이 있어도 띄우지 않습니다.
+2. 권한 단위는 지금과 같습니다: 계획·평가·검수는 단계별, 개발은 할 일별. 다음 할 일의 목록은 `needs`로 다시 계산합니다. 개발을 처음 시작할 때(작업 폴더에 `state.json`이 없을 때)는 할 일별 목록보다 먼저 개발을 시작할 때의 목록(`--stage dev`, `--task` 없이)으로 세션을 띄워 바탕 검사까지 끝냅니다. 그 세션이 바탕 검사가 끝났다고 알린 뒤에 첫 할 일의 목록으로 띄웁니다. 두 목록을 합쳐 주지 않습니다. 띄울 때 어느 목록으로 띄웠는지(개발을 시작할 때의 목록인지, 할 일 몇 번의 목록인지)를 전달할 것에 적습니다.
+3. 승인은 확인된 사람의 원문만입니다. 같은 승인 글을 다시 전달하는 것은 새 승인이 아닙니다.
+4. 확인된 승인의 원문과 직전 제안이 글자로 담은 범위 안에서는, 할 일 사이에 사람에게 "계속"을 다시 받지 않습니다. 그 범위 밖이거나 hb가 사람에게 물으라고 정한 경우에만 묻습니다.
+5. 사람의 원문과 옮겨 적은 말을 구분해 전달합니다.
+6. 거부된 호출을 같은 방식으로 다시 보내지 않습니다. 다시 부를 때는 무엇을 바꿨는지 적습니다.
+7. 모의 명령이 됐다고 실명령의 권한이 확인된 것으로 보지 않습니다.
+8. `Bash(...)` 규칙의 인자에 닫는 괄호를 넣지 않습니다.
 
 ## 제품 저장소에 있어야 하는 것
 
@@ -121,8 +144,14 @@ Hermes Agent에서 쓰려면 [docs/hermes.md](docs/hermes.md)를, OpenClaw 같�
 }
 ```
 
+  프로그램이 돌리지 않는 부가 검사 명령(lint, 타입 검사, build 등)은 선택 항목 `aux`에 명령마다 문자열 목록으로 적습니다. `version`은 올리지 않습니다. `needs`가 개발 단계의 할 일별 목록에 이 명령들을 넣고, 그때 모양이 틀리면 멈춥니다. `aux`가 없으면 부가 검사 항목 없이 냅니다. `aux`에는 올리기(push)·합치기·배포 명령을 적지 않습니다. 검사 계약의 `aux`와 `preflight`의 `--aux <경로>`(보조검증이 쓸 경로)는 이름만 같고 다른 것입니다. 둘은 서로 읽지 않습니다.
+
+```json
+"aux": [["flake8", ".", "--max-line-length=88"], ["python", "manage.py", "check"]]
+```
+
 - `.gitignore`에 `logs/`
-- (선택) `.harness/README.md` 끝의 "운용 정책" 칸. 저장소마다 다른 것(실행기, 검사 환경, 부가 검사, 승인 채널, 제안, push·PR·병합, 배포, 기록)을 정합니다. hb 규칙과 부딪치면 멈추고 사람에게 묻습니다. 아래 형식에서 `< >`는 채우고, `|`는 하나만 고르고, 해당 없는 줄은 지웁니다.
+- (선택) `.harness/README.md` 끝의 "운용 정책" 칸. 저장소마다 다른 것(실행기, 검사 환경, 부가 검사, 승인 채널, 제안, push·PR·병합, 배포, 기록)을 정합니다. hb 규칙과 부딪치면 멈추고 사람에게 묻습니다. "부가 검사" 줄은 사람이 읽고, 검사 계약의 `aux`는 프로그램(`needs`)이 읽습니다. 둘이 어긋나면 멈추고 사람에게 묻습니다. 아래 형식에서 `< >`는 채우고, `|`는 하나만 고르고, 해당 없는 줄은 지웁니다.
 
 ```markdown
 ## 운용 정책
