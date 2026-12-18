@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """hb: 검사를 직접 돌려 판정하고 기록하는 작은 프로그램.
 
-명령은 여섯이다.
+명령은 일곱이다.
+  needs     필요 권한 목록. 단계마다 누가, 무엇을(쓰기, 실행, 보조 AI 부르기), 어디에 또는 어떤 명령으로, 왜 필요한지를 낸다.
+            검사를 돌리지 않고, 아무것도 만들거나 고치지 않는다. 계획 단계는 작업 폴더가 없어도 낸다.
+            개발 단계에 --task 를 주면 그 할 일 하나의 목록을 역할별로 낸다(지휘와 구현자. 검토자는 항목이 없다).
+            검사 계약의 aux(부가 검사 명령)는 이 목록에서만 읽고, 모양이 틀리면 틀린 자리를 적어 멈춘다.
+            --format claude 는 같은 목록을 Claude Code 실행 옵션의 글자로 더 낸다(tools, allowed, unrendered).
+            --granted 는 실제로 줄 규칙들을 allowed와 글자 그대로 견주어, 빠짐이나 넘침이 있으면 멈춘다.
   preflight 시작 전 검증. 검사를 돌리지 않고, 돌려도 완료 증거가 안 되는 경우(환경, 증거 경로, 범위, 시간)를
             미리 막는다. 제품 결과, 환경, 보조검증을 따로 적는다. 기록을 만들거나 고치지 않는다.
   baseline  바탕 검사. 작업 트리가 깨끗한지 보고, 전체 검사를 돌려 원래 깨져 있는 테스트를 적는다. 작업마다 한 번.
@@ -363,7 +369,7 @@ def load_json(path, what):
 
 
 class Ctx:
-    def __init__(self, args):
+    def __init__(self, args, need_work=True):
         self.repo = os.path.abspath(args.repo) if args.repo else git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
         self.contract = load_json(os.path.join(self.repo, CONTRACT), "검사 계약")
         missing = [k for k in CONTRACT_KEYS if k not in self.contract]
@@ -380,7 +386,7 @@ class Ctx:
             self.report_dir = self.safe_report_dir()
         self.work_rel = WORK_ROOT + "/" + args.work
         self.work = os.path.join(self.repo, self.work_rel)
-        if not os.path.isdir(self.work):
+        if need_work and not os.path.isdir(self.work):  # 계획 단계의 needs만 작업 폴더 없이 온다 (계획이 폴더를 만든다)
             raise Stop("stop", "작업 폴더가 없음: " + self.work_rel)
         self.state_path = os.path.join(self.work, "state.json")
 
@@ -942,6 +948,482 @@ def cmd_review(ctx, args):
             "tasks": {t["id"]: {"criteria": t.get("criteria", []), "tests": proof[t["id"]]} for t in tasks}}
 
 
+# --- 필요 권한 목록 ---
+STAGES = {"plan": "계획 단계", "dev": "개발 단계를 시작할 때", "eval": "평가 단계", "review": "검수 단계"}
+# 부를 때 정해지는 값의 자리. 목록은 검사 기록에 기대지 않으므로 브랜치, 커밋 메시지, 커밋을 모두 자리로만 낸다
+# (할 일별 목록의 커밋만, --commit-message로 글을 받으면 자리 대신 그 글을 낸다)
+BRANCH_SLOT = "<작업 브랜치>"
+COMMIT_MESSAGE_SLOT = "<커밋 메시지>"
+BASE_COMMIT_SLOT = "<시작 커밋>"
+EVAL_COMMIT_SLOT = "<평가 대상 커밋>"
+SINCE_COMMIT_SLOT = "<마지막 평가의 대상 커밋>"
+# 작업 이름과 할 일 번호에 들면 안 되는 글자. 경로를 가르는 글자와, git add가 여러 폴더로 푸는 글롭 글자
+WORK_NAME_BAD_CHARS = "/\\*?["
+# 실행 항목의 안쪽 칸. 목록이 구조로 낸 파이프와 리디렉션(부분 명령들, 받는 파일)을 담고, 출력하지 않는다
+SHAPE = "_shape"
+# 쓰기 항목의 안쪽 칸. 하네스가 스스로 낸 작업 폴더 쓰기(need_write가 만든 것)에만 붙고, 출력하지 않는다.
+# 할 일 목록의 값(allowed_files)으로 만든 항목에는 어떤 경로를 적어도 붙지 않는다 (값이 아니라 만든 곳이 정한다)
+OWN_WORK_WRITE = "_own_work_write"
+# 출력하지 않는 안쪽 칸들
+INNER_KEYS = (SHAPE, OWN_WORK_WRITE)
+
+
+def is_one_folder_name(name):
+    """작업 이름이나 할 일 번호가 이름 하나인가 (작업 이름은 폴더 이름, 할 일 번호는 변경 기록의 파일 이름에 든다).
+
+    아니면 목록의 대상이 그 작업 폴더 밖(위 폴더, 다른 작업 폴더)이나 그 작업 폴더의 logs 밖을 가리킨다.
+    """
+    return name not in ("", ".", "..") and not any(c in name for c in WORK_NAME_BAD_CHARS)
+
+
+def need_write(ctx, name, why):
+    """지휘가 작업 폴더의 파일을 쓰는 것 하나. 대상은 저장소 기준 경로다.
+
+    name은 이 프로그램이 적은 글자다 (할 일 목록의 값을 넣지 않는다). 그래서 안쪽 칸(OWN_WORK_WRITE)을 붙여,
+    글롭이 든 이름(tasks/*.md 등)도 규칙으로 내게 한다. 안쪽 칸은 출력하지 않는다.
+    """
+    return {"who": "conductor", "kind": "write", "target": ctx.work_rel + "/" + name, "why": why,
+            OWN_WORK_WRITE: True}
+
+
+def need_run(command, why, who="conductor"):
+    """명령 실행 하나. 대상은 명령의 문자열 목록이다."""
+    return {"who": who, "kind": "run", "target": list(command), "why": why}
+
+
+def need_piped(parts, why, into=None):
+    """파이프로 이은 명령 하나(부분 명령의 목록). into가 있으면 출력을 그 파일(저장소 기준 경로)로 받는다.
+
+    대상은 낱말 "|"와 ">"가 든 목록 하나다. 이 낱말은 값으로 들어온 "|", ">"와 글자가 같아 대상만으로는
+    가를 수 없으므로, 부분 명령들과 받는 파일을 안쪽 칸(SHAPE)에 따로 둔다. 안쪽 칸은 출력하지 않는다.
+    """
+    command = []
+    for part in parts:
+        command += (["|"] if command else []) + list(part)
+    if into is not None:
+        command += [">", into]
+    entry = need_run(command, why)
+    entry[SHAPE] = ([list(part) for part in parts], into)
+    return entry
+
+
+def need_agent(name, why):
+    """보조 AI 부르기 하나. 부르는 쪽은 지휘이고, 대상은 부를 보조 AI의 이름이다."""
+    return {"who": "conductor", "kind": "agent", "target": name, "why": why}
+
+
+def hb_call(ctx, args, name, *rest):
+    """이 프로그램을 부르는 명령. 파이썬과 프로그램의 경로는 지금 돌고 있는 것 그대로다."""
+    return [sys.executable, os.path.abspath(__file__), "--repo", ctx.repo, name, "--work", args.work, *rest]
+
+
+def needs_plan(ctx, args):
+    return [
+        need_write(ctx, "spec.md", "설명서를 씀"),
+        need_write(ctx, "INDEX.md", "진행표에 상태와 승인 기록을 적음"),
+        need_write(ctx, "tasks.json", "할 일 목록을 씀"),
+        need_write(ctx, "tasks/*.md", "할 일 본문을 씀"),
+        need_run(["git", "switch", "-c", BRANCH_SLOT], "지금 있는 브랜치에서 작업 브랜치를 만듦"),
+        need_run(["git", "add", ctx.work_rel], "작업 폴더의 파일만 올림"),
+        need_run(["git", "commit", "-m", COMMIT_MESSAGE_SLOT], "작업 폴더의 첫 커밋"),
+        need_run(hb_call(ctx, args, "preflight"), "개발할 환경을 확인함 (검사를 돌리지 않음)"),
+    ]
+
+
+def needs_dev(ctx, args):
+    if args.task is not None:  # 빈 글도 할 일 목록을 달라고 부른 것이다 (없는 번호로 멈춘다)
+        return needs_task(ctx, args)
+    return [
+        need_run(["git", "status"], "작업 브랜치에 있는지와 지금 변경 상태를 봄"),
+        need_run(hb_call(ctx, args, "preflight"), "바탕 검사 전의 시작 전 검증 (검사를 돌리지 않음)"),
+        need_run(hb_call(ctx, args, "baseline"), "바탕 검사 (작업마다 한 번, 전체 검사를 돌림)"),
+        need_write(ctx, "INDEX.md", "바탕 검사의 summary를 진행표에 적음"),
+    ]
+
+
+def word_fault(word):
+    """명령의 낱말이나 경로로 받을 수 없으면 그 이유, 받을 수 있으면(비어 있지 않은 문자열이면) None."""
+    if not isinstance(word, str):
+        return "문자열이 아님"
+    return None if word else "비어 있음"
+
+
+def aux_commands(ctx):
+    """검사 계약의 부가 검사 명령들(선택 항목 aux). 프로그램이 돌리지 않고 목록에만 낸다.
+
+    명령의 목록이고 명령마다 비어 있지 않은 문자열의 목록이어야 한다. 틀리면 틀린 자리를 적어 멈춘다.
+    이 확인은 할 일별 목록에서만 한다. 다른 명령은 aux를 읽지 않으므로 판정이 달라지지 않는다.
+    """
+    if "aux" not in ctx.contract:
+        return []
+    aux = ctx.contract["aux"]
+    if not isinstance(aux, list):
+        raise Stop("stop", "검사 계약의 aux가 명령의 목록이 아님")
+    wrong = []
+    for n, command in enumerate(aux, 1):
+        if not isinstance(command, list):
+            wrong.append("%d번째 명령이 낱말의 목록이 아님" % n)
+        elif not command:
+            wrong.append("%d번째 명령이 비어 있음" % n)
+        else:
+            wrong += ["%d번째 명령의 %d번째 낱말이 %s" % (n, m, word_fault(word))
+                      for m, word in enumerate(command, 1) if word_fault(word)]
+    if wrong:
+        raise Stop("stop", "검사 계약의 aux 모양이 틀림: " + ", ".join(wrong))
+    return aux
+
+
+def task_file_fault(ctx, path):
+    """구현자가 고칠 파일로 받을 수 없는 경로면 그 이유, 받을 수 있으면 None.
+
+    저장소 안이고 작업 폴더, 작업 폴더를 품은 윗폴더, .git 폴더가 아닌, 정리된 꼴의 저장소 기준 경로만 받는다
+    (./, //, 끝의 /, 가운데 ..이 없는 것). 윗폴더를 받으면 그 쓰기와 올리기가 작업 폴더를 통째로 담는다.
+    통과 확인이 git이 내는 정리된 경로와 견주므로, 정리되지 않은 경로는 실제 파일과 맞지 않는다.
+    글롭 글자는 글자 그대로 두고, 글롭이 덮는 범위는 여기서 가리지 않는다.
+    """
+    fault = word_fault(path)
+    if fault:
+        return fault
+    norm = os.path.normpath(path).replace(os.sep, "/")
+    if path.startswith("-"):
+        return "-로 시작함 (git이 옵션으로 읽음)"
+    if path.startswith(":"):
+        return ":로 시작함 (git이 경로 지정 문법으로 읽음)"
+    if path.startswith("/") or os.path.isabs(path) or norm == ".." or norm.startswith("../"):
+        return "저장소 밖을 가리킴"
+    if norm == ".":
+        return "저장소 전체를 가리킴"
+    if ctx.work_rel.startswith(norm + "/"):
+        return "작업 폴더를 품은 폴더를 가리킴 (구현자는 작업 폴더를 고치지 않음)"
+    if norm == ctx.work_rel or norm.startswith(ctx.work_rel + "/"):
+        return "작업 폴더 안을 가리킴 (구현자는 작업 폴더를 고치지 않음)"
+    if norm == ".git" or norm.startswith(".git/"):
+        return ".git 폴더를 가리킴 (git이 쓰고 실행하는 곳이라 구현자가 고치지 않음)"
+    if path != norm:
+        return "정리된 꼴이 아님 (정리하면 %s)" % norm
+    return None
+
+
+def task_words(ctx, task, key):
+    """할 일의 allowed_files나 check_args. 틀리면 몇 번째가 왜 틀렸는지 적어 멈춘다.
+
+    할 일 목록은 AI가 쓰는 파일이고 이 목록이 허용 규칙의 바탕이라, 글자 그대로 옮기기 전에 모양을 본다.
+    빈 목록도 멈춘다: 파일이 없으면 올리기와 커밋의 범위가 사라지고, 테스트 인자가 없으면 테스트 명령이 전체 검사가 된다.
+    check_args의 원소는 경로가 아닐 수 있어(-k, tests/x.py::test_y) 비어 있지 않은 문자열인지만 본다.
+    이 확인은 할 일별 목록에서만 한다. 다른 명령은 여기를 지나지 않으므로 판정이 달라지지 않는다.
+    """
+    items = task[key]
+    if not isinstance(items, list):
+        raise Stop("stop", "할 일 %s의 %s가 목록이 아님" % (task["id"], key))
+    if not items:
+        raise Stop("stop", "할 일 %s의 %s가 비어 있음" % (task["id"], key))
+    faults = [task_file_fault(ctx, item) if key == "allowed_files" else word_fault(item) for item in items]
+    wrong = ["%d번째가 %s" % (n, fault) for n, fault in enumerate(faults, 1) if fault]
+    if wrong:
+        raise Stop("stop", "할 일 %s의 %s 모양이 틀림: %s" % (task["id"], key, ", ".join(wrong)))
+    return items
+
+
+def task_test_command(ctx, task):
+    """그 할 일의 테스트만 도는 명령. 검사를 돌릴 때처럼 runner로 가른다 (pytest면 계약의 command를 쓰지 않는다).
+
+    계약의 command를 쓸 때는 낱말마다 비어 있지 않은지 본다 (Ctx는 문자열인지만 본다). 틀리면 틀린 자리를 적어 멈춘다.
+    이 확인은 할 일별 목록에서만 한다. 다른 명령은 여기를 지나지 않으므로 판정이 달라지지 않는다.
+    """
+    if ctx.contract["runner"] == "pytest":
+        return [sys.executable, "-m", "pytest", *task["check_args"]]
+    command = ctx.contract["command"]
+    wrong = ["%d번째 낱말이 %s" % (n, word_fault(word)) for n, word in enumerate(command, 1) if word_fault(word)]
+    if wrong:
+        raise Stop("stop", "검사 계약의 command 모양이 틀림: " + ", ".join(wrong))
+    return [*command, *task["check_args"]]
+
+
+def needs_task(ctx, args):
+    """할 일 하나의 목록. 구현자와 지휘의 것만 있다 (검토자는 읽기만 하므로 항목이 없다).
+
+    그 할 일의 파일은 할 일 목록에 적힌 글자 그대로 낸다 (글롭을 펼치지 않는다).
+    """
+    task = ctx.task(args.task)
+    tid = task["id"]
+    if not is_one_folder_name(tid):  # 번호가 변경 기록의 파일 이름에 들어가므로, 아니면 그 경로가 작업 폴더의 logs를 벗어난다
+        raise Stop("stop", "할 일 번호가 이름 하나가 아님: " + tid)
+    files = task_words(ctx, task, "allowed_files")
+    task_words(ctx, task, "check_args")
+    aux = aux_commands(ctx)
+    commit = need_run(["git", "commit", "-m", args.commit_message or COMMIT_MESSAGE_SLOT, "--", *files, ctx.work_rel],
+                      "이 할 일의 파일과 작업 폴더만 커밋함")
+    if not args.commit_message:  # 빈 글도 받지 못한 것이다
+        commit["missing"] = "commit-message"
+    return [
+        *[{"who": "implementer", "kind": "write", "target": f, "why": "이 할 일의 바꿔도 되는 파일을 고침"} for f in files],
+        need_run(task_test_command(ctx, task), "이 할 일의 테스트만 돌림", "implementer"),
+        need_write(ctx, "INDEX.md", "이 할 일의 결과를 진행표에 적음"),
+        need_run(hb_call(ctx, args, "preflight", "--task", tid), "검사 전의 시작 전 검증 (검사를 돌리지 않음)"),
+        need_run(hb_call(ctx, args, "check", "--task", tid, "--phase", "red"), "실패 확인"),
+        need_run(hb_call(ctx, args, "check", "--task", tid, "--phase", "green"), "통과 확인 (전체 검사를 돌림)"),
+        need_run(hb_call(ctx, args, "done", "--task", tid), "완료 표시 (통과한 코드가 그대로 올라가 있는지 봄)"),
+        need_run(hb_call(ctx, args, "setup-fix", "--task", tid, "--phase", "before"),
+                 "준비 데이터 정정: 고치기 전의 실패를 남김"),
+        need_run(hb_call(ctx, args, "setup-fix", "--task", tid, "--phase", "after"),
+                 "준비 데이터 정정: 같은 인자로 다시 돌려 견줌"),
+        need_run(["git", "status"], "지금 변경 상태를 봄 (끊긴 뒤에 이어 갈 때도)"),
+        need_run(["git", "log", "-1", "--oneline"], "마지막 커밋을 봄"),
+        need_run(["git", "diff", "--cached", "--name-only"], "올려 둔 파일이 이 할 일의 것뿐인지 봄"),
+        need_piped([["git", "diff", "HEAD"], ["shasum"]], "검토 앞뒤로 변경 내용이 그대로인지 봄"),
+        need_run(["git", "status", "--porcelain"], "검토 앞뒤로 변경 상태가 그대로인지 봄"),
+        need_piped([["git", "ls-files", "-o", "--exclude-standard", "-z"], ["xargs", "-0", "shasum"], ["shasum"]],
+                   "검토 앞뒤로 git에 없는 새 파일의 내용이 그대로인지 봄"),
+        need_piped([["git", "diff", "HEAD", "--", *files]], "검토자에게 줄 변경 기록을 뜸",
+                   into="%s/logs/%s-impl-diff.log" % (ctx.work_rel, tid)),
+        need_run(["git", "add", *files], "이 할 일의 파일만 올림"),
+        need_run(["git", "add", ctx.work_rel], "작업 폴더를 올림"),
+        commit,
+        *[need_run(command, "부가 검사 (검사 계약의 aux, 프로그램이 돌리지 않는 검증 명령)") for command in aux],
+        need_agent("hb:implementer", "구현자를 부름 (테스트 쓰기, 구현, 지적 반영)"),
+        need_agent("hb:reviewer", "검토자를 부름 (테스트 읽기, 구현 검토)"),
+    ]
+
+
+def needs_added_tasks_and_commit(ctx):
+    """평가와 검수가 함께 하는 것: 할 일을 더할 때의 파일 쓰기, 작업 폴더만 올려 커밋하기."""
+    return [
+        need_write(ctx, "tasks.json", "할 일을 더할 때 할 일 목록에 다음 번호로 더함"),
+        need_write(ctx, "tasks/*.md", "할 일을 더할 때 그 할 일의 본문을 씀"),
+        need_run(["git", "add", ctx.work_rel], "작업 폴더만 올림"),
+        need_run(["git", "commit", "-m", COMMIT_MESSAGE_SLOT], "작업 폴더만 커밋함"),
+    ]
+
+
+def needs_eval(ctx, args):
+    return [
+        need_write(ctx, "eval-*.md", "평가 기록을 씀 (번호는 이전 평가 다음 번호)"),
+        need_write(ctx, "INDEX.md", "진행표에 평가 번호와 결과를 적음"),
+        need_run(["git", "status", "--porcelain"], "작업 폴더 밖의 변경이 없는지 봄 (시작할 때와 마무리 때)"),
+        need_run(["git", "rev-parse", "HEAD"], "평가 대상 커밋을 적고 마무리 때 그대로인지 봄"),
+        need_run(["git", "diff", BASE_COMMIT_SLOT, EVAL_COMMIT_SLOT, "--", ".", ":(exclude)" + ctx.work_rel],
+                 "시작 커밋부터 평가 대상 커밋까지 바뀐 것을 읽음 (작업 폴더는 뺌)"),
+    ] + needs_added_tasks_and_commit(ctx)
+
+
+def needs_review(ctx, args):
+    return [
+        need_write(ctx, "review-*.md", "검수 기록을 씀 (번호는 이전 검수 다음 번호)"),
+        need_write(ctx, "INDEX.md", "진행표에 검수 번호와 결과를 적음"),
+        need_run(hb_call(ctx, args, "review", "--since", SINCE_COMMIT_SLOT),
+                 "프로그램 검수 검사 (전체 검사를 다시 돌림)"),
+        need_run(["git", "rev-parse", "HEAD"], "대조 앞뒤로 커밋이 그대로인지 봄"),
+        need_run(["git", "status", "--porcelain"], "대조 앞뒤로 변경 상태가 그대로인지 봄"),
+    ] + needs_added_tasks_and_commit(ctx)
+
+
+NEEDS = {"plan": needs_plan, "dev": needs_dev, "eval": needs_eval, "review": needs_review}
+
+
+# --- Claude Code 실행 옵션 표기 (--format claude) ---
+# 부를 때 정해지는 값의 자리 글자들. 이 글자가 든 명령은 실제로 부를 명령과 글자가 달라 규칙으로 적지 않는다
+SLOTS = (BRANCH_SLOT, COMMIT_MESSAGE_SLOT, BASE_COMMIT_SLOT, EVAL_COMMIT_SLOT, SINCE_COMMIT_SLOT)
+# 글자와 숫자 말고, 명령의 낱말에 그대로 적어도 되는 글자
+RULE_SAFE_PUNCT = "_-./:=@%+,"
+RULE_GLOB_CHARS = "*?["
+# 쓰기 경로(gitignore 꼴)에 글자 그대로 적는 글롭 글자. 명령의 낱말 쪽(RULE_GLOB_CHARS)은 그대로 둔다
+RULE_PATH_GLOB_CHARS = RULE_GLOB_CHARS + "]"
+# 이 글자가 든 쓰기 경로를 규칙으로 내지 않는 이유 (하네스가 스스로 낸 작업 폴더 쓰기는 뺀다. edit_rule)
+GLOB_WRITE_REASON = "글롭이 든 쓰기 경로 (폴더 이름에 맞으면 그 아래까지 열림. 파일 이름을 그대로 적는다)"
+
+
+def rule_word(word):
+    """낱말을 Bash(...) 규칙에 적는 글자. 적을 수 없으면 None.
+
+    안전한 글자만 든 낱말은 그대로, 안전한 글자와 빈칸(" ")만 든 낱말은 작은따옴표로 싼다.
+    그 밖의 글자(따옴표, 탭, 줄바꿈, 셸 글자, 괄호, 글롭 글자)가 든 낱말은 뜻이 확인되지 않아 적지 않는다.
+    """
+    if word and all(c.isalnum() or c in RULE_SAFE_PUNCT for c in word):
+        return word
+    if word and all(c.isalnum() or c in RULE_SAFE_PUNCT or c == " " for c in word):
+        return "'%s'" % word
+    return None
+
+
+def rule_word_faults(word):
+    """낱말을 Bash(...) 규칙에 적을 수 없는 이유들. 적을 수 있으면 빈 목록."""
+    if rule_word(word) is not None:
+        return []
+    if not word:
+        return ["빈 낱말"]
+    faults, rest = [], word
+    slots = [slot for slot in SLOTS if slot in word]
+    for slot in slots:
+        rest = rest.replace(slot, "")
+    if slots:
+        faults.append("값의 자리 글자가 든 명령 (%s, 부를 때 정해지는 값)" % ", ".join(slots))
+    if ")" in rest:
+        faults.append("닫는 괄호가 든 낱말")
+    if any(c in rest for c in RULE_GLOB_CHARS):
+        faults.append("글롭 글자가 든 낱말 (명령에서의 표기 미확인)")
+    other = [c for c in dict.fromkeys(rest)
+             if not (c.isalnum() or c in RULE_SAFE_PUNCT or c in " )" + RULE_GLOB_CHARS)]
+    if other:
+        faults.append("규칙으로 적을 수 없는 글자가 든 낱말 (%s)" % json.dumps("".join(other), ensure_ascii=False))
+    return faults
+
+
+def rule_path_faults(path):
+    """쓰기 경로를 Edit(...) 규칙에 적을 수 없는 이유들. 적을 수 있으면 빈 목록.
+
+    규칙의 경로는 gitignore 꼴로 읽히므로, 그 꼴에서 뜻이 그대로라고 확인된 글자만 적는다:
+    글자와 숫자, 안전한 구두점, 글롭 글자(*, ?, [, ]. 여기서는 이유를 내지 않고 edit_rule이 가린다),
+    마디 가운데의 빈칸(" ").
+    그 밖의 글자(괄호, 역슬래시, 줄바꿈, 탭, 셸 글자, !, 따옴표 등)가 든 경로와,
+    마디가 빈칸으로 시작하거나 끝나는 경로(끝 빈칸은 버려져 목록에 없는 다른 경로를 가리킨다)는 적지 않는다.
+    """
+    if not path:
+        return ["빈 경로"]
+    faults, parts = [], path.split("/")
+    if ")" in path:
+        faults.append("닫는 괄호가 든 경로")
+    if "(" in path:
+        faults.append("여는 괄호가 든 경로")
+    if "\\" in path:
+        faults.append("역슬래시가 든 경로")
+    bang = any(part.startswith("!") for part in parts)
+    if bang:
+        faults.append("!로 시작하는 마디가 든 경로")
+    if any(part != part.strip(" ") for part in parts):
+        faults.append("빈칸으로 시작하거나 끝나는 마디가 든 경로 (규칙에서 그 빈칸이 지켜지는지 미확인)")
+    named = "()\\" + ("!" if bang else "")  # 위에서 이유를 따로 적은 글자
+    other = "".join(c for c in dict.fromkeys(path)
+                    if not (c.isalnum() or c in RULE_SAFE_PUNCT or c in RULE_PATH_GLOB_CHARS or c == " " or c in named))
+    if other:  # 줄바꿈처럼 찍히지 않는 글자는 \n, \uXXXX 꼴로 적어 이유가 한 줄로 남게 한다
+        faults.append("규칙으로 적을 수 없는 글자가 든 경로 (%s)" % json.dumps(other, ensure_ascii=not other.isprintable()))
+    return faults
+
+
+def edit_rule(path, own_work_write=False):
+    """쓰기 경로 하나의 (Edit 규칙 글자 또는 None, 규칙으로 적지 못하는 이유들).
+
+    슬래시가 든 경로는 Edit(./<경로>)다 (가운데 빈칸도 글자 그대로).
+    슬래시가 없는 경로(저장소 맨 위의 파일)는 Edit(/<이름>)다. Edit(./<이름>)은 gitignore 꼴이라
+    아래 폴더의 같은 이름 파일(sub/<이름>)에도 맞고, 맨 앞의 /는 주 작업 폴더의 맨 위에 붙든다.
+    근거: execution-handoff-fix 진행표 "01 시작하기 전에: 격리 시험" (Claude Code 2.1.346에서
+    Edit(/README.md)는 README.md 허용, sub/README.md 거부. Edit(/a b.py)도 맨 위만 허용).
+    글롭 글자(*, ?, [, ])가 든 경로는 슬래시가 있든 없든 규칙으로 내지 않는다 (이유와 함께 unrendered).
+    글롭이 든 규칙은 폴더 이름에 맞으면 그 아래 쓰기도 허용됐다. 근거: execution-handoff-fix/review-01.md
+    "전달받은 실측" 4 (Claude Code 2.1.346에서 Edit(/s*) 하나로 sub/a.py 쓰기가 허용됨).
+    예외는 하네스가 스스로 낸 작업 폴더 쓰기뿐이다 (own_work_write. tasks/*.md, eval-*.md, review-*.md는
+    지금 글자 그대로 Edit(./<경로>)). 그 갈래는 경로의 글자가 아니라 항목을 만든 곳(need_write)이 정하므로,
+    할 일 목록의 값(allowed_files)으로는 어떤 경로를 적어도 들어갈 수 없다. 슬래시가 없는 경로에는 걸지 않는다.
+    rule_path_faults의 판정은 모든 꼴에 그대로 먼저 건다.
+    """
+    faults = rule_path_faults(path)
+    slash = "/" in path
+    if any(c in path for c in RULE_PATH_GLOB_CHARS) and not (own_work_write and slash):
+        faults.append(GLOB_WRITE_REASON)
+    return (None if faults else ("Edit(./%s)" if slash else "Edit(/%s)") % path), faults
+
+
+def claude_rules(entry):
+    """항목 하나의 (허용 규칙들, 규칙으로 적지 못하는 이유들). 이유가 하나라도 있으면 그 항목은 규칙을 내지 않는다.
+
+    쓰기는 Edit 규칙 하나다. 슬래시가 든 경로는 Edit(./<경로>), 맨 위의 이름은 Edit(/<이름>) (edit_rule이 정하고 가린다).
+    글롭이 든 쓰기 경로는 규칙을 내지 않는다. 하네스가 스스로 낸 작업 폴더 쓰기(안쪽 칸 OWN_WORK_WRITE)만 그대로 낸다.
+    실행은 부분 명령마다 Bash(<낱말을 빈칸 하나로 이은 글자>) 하나이고, 출력을 받는 파일이 있으면 그 파일의
+    Edit 규칙 하나를 더한다 (같은 edit_rule. 변경 기록은 작업 폴더 안이라 늘 Edit(./<경로>)다).
+    파이프와 리디렉션은 안쪽 칸(SHAPE)에 든 구조로만 알아본다. 값으로 들어온 "|", ">"는 적을 수 없는 낱말일 뿐이다.
+    보조 AI 부르기는 규칙이 필요 없다 (도구 목록의 Agent로만 드러난다).
+    """
+    if entry["kind"] == "write":
+        rule, faults = edit_rule(entry["target"], entry.get(OWN_WORK_WRITE) is True)
+        return ([] if faults else [rule]), faults
+    if entry["kind"] != "run":
+        return [], []
+    parts, into = entry.get(SHAPE) or ([entry["target"]], None)
+    no_message = entry.get("missing") == "commit-message"
+    faults = ["커밋 메시지를 받지 못함"] if no_message else []
+    for part in parts:
+        if not part:
+            faults.append("빈 명령")
+        for word in part:
+            if not (no_message and word == COMMIT_MESSAGE_SLOT):  # 그 자리의 이유는 위에 적었다
+                faults += rule_word_faults(word)
+    into_rule = None
+    if into is not None:
+        if rule_word(into) != into:
+            faults.append("리디렉션의 대상이 안전한 글자만 든 낱말이 아님")
+        else:
+            into_rule, into_faults = edit_rule(into)
+            faults += into_faults
+    if faults:
+        return [], list(dict.fromkeys(faults))
+    rules = ["Bash(%s)" % " ".join(rule_word(word) for word in part) for part in parts]
+    if into_rule is not None:
+        rules.append(into_rule)
+    return rules, []
+
+
+def claude_format(entries):
+    """목록을 Claude Code의 실행 옵션에 넣을 글자로: (쓸 도구 이름, 허용 규칙, 규칙으로 적지 못한 항목).
+
+    규칙은 세션에 한 벌이라 누가(who)를 가리지 않고, 같은 규칙은 한 번만 낸다.
+    """
+    kinds = {e["kind"] for e in entries}
+    tools = ["Read", "Glob", "Grep"]
+    if "write" in kinds:
+        tools += ["Edit", "Write"]
+    if "run" in kinds:
+        tools.append("Bash")
+    if "agent" in kinds:
+        tools.append("Agent")
+    allowed, unrendered = [], []
+    for entry in entries:
+        rules, faults = claude_rules(entry)
+        if faults:
+            unrendered.append({"who": entry["who"], "kind": entry["kind"], "target": entry["target"],
+                               "why": entry["why"], "reason": ", ".join(faults)})
+            continue
+        for rule in rules:
+            if rule not in allowed:
+                allowed.append(rule)
+    return tools, allowed, unrendered
+
+
+def cmd_needs(ctx, args):
+    """필요 권한 목록. 검사를 돌리지 않고, 아무것도 만들거나 고치지 않는다. 검사 기록(state.json)에 기대지 않는다."""
+    if not is_one_folder_name(args.work):  # 이 목록이 허용 규칙의 바탕이라, 대상이 작업 폴더 하나를 벗어나면 내지 않는다
+        raise Stop("stop", "작업 이름이 폴더 이름 하나가 아님: " + args.work)
+    if args.task is not None and args.stage != "dev":
+        raise Stop("stop", "--task는 개발 단계(--stage dev)에서만 줄 수 있음")
+    if args.granted is not None and args.format != "claude":  # 규칙을 하나도 주지 않은 --granted도 준 것이다
+        raise Stop("stop", "--granted는 --format claude와 함께만 줄 수 있음")
+    entries = NEEDS[args.stage](ctx, args)
+    kinds = [e["kind"] for e in entries]
+    summary = "%s의 필요 권한 %d건: 쓰기 %d, 실행 %d" % (
+        STAGES[args.stage] if args.task is None else "개발 단계 할 일 " + args.task,
+        len(entries), kinds.count("write"), kinds.count("run"))
+    if "agent" in kinds:
+        summary += ", 보조 AI 부르기 %d" % kinds.count("agent")
+    out = {"verdict": "ok", "stage": args.stage,
+           "entries": [{k: v for k, v in e.items() if k not in INNER_KEYS} for e in entries], "summary": summary}
+    if args.format != "claude":
+        return out
+    tools, allowed, unrendered = claude_format(entries)
+    counts = "허용 규칙 %d개, 규칙으로 적지 못한 항목 %d건" % (len(allowed), len(unrendered))
+    out["summary"] += " / " + counts
+    out.update(tools=tools, allowed=allowed, unrendered=unrendered)
+    if args.granted is None:
+        return out
+    # 받은 규칙과 글자 그대로 견준다 (넓은 규칙이 좁은 규칙을 덮는지 따지지 않는다). 겹친 것은 하나로 본다
+    granted = list(dict.fromkeys(rule for group in args.granted for rule in group))
+    missing = [rule for rule in allowed if rule not in granted]
+    extra = [rule for rule in granted if rule not in allowed]
+    if missing or extra:
+        raise Stop("stop", "받은 규칙이 허용 규칙과 꼭 맞지 않음: 빠진 규칙 %d개, 넘친 규칙 %d개 (%s)" % (
+            len(missing), len(extra), counts), missing=missing, extra=extra)
+    out["summary"] += ", 받은 규칙과 대조함: 빠진 규칙 0개, 넘친 규칙 0개"
+    out.update(missing=[], extra=[])
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="hb", description="검사를 직접 돌려 판정하고 기록한다.")
     p.add_argument("--repo", default=None, help="제품 저장소 (기본: 지금 폴더의 저장소)")
@@ -969,11 +1451,21 @@ def main(argv=None):
     s.add_argument("--task", default=None, help="할 일 번호 (--baseline이 아니면 필수)")
     s.add_argument("--phase", default=None, choices=("before", "after"), help="--baseline이 아니면 필수")
     s.add_argument("select", nargs="*", help="-- 뒤에 테스트를 고르는 인자 (before만)")
+    s = sub.add_parser("needs")
+    s.add_argument("--work", required=True, help="작업 이름")
+    s.add_argument("--stage", required=True, choices=tuple(STAGES), help="어느 단계의 목록인지")
+    s.add_argument("--task", default=None, help="할 일 번호 (개발 단계에서만. 주면 그 할 일 하나의 목록을 낸다)")
+    s.add_argument("--commit-message", default=None, help="그 할 일의 커밋 메시지 (--task와 함께 줄 때만 쓰인다)")
+    s.add_argument("--format", default=None, choices=("claude",),
+                   help="claude면 Claude Code 실행 옵션에 넣을 글자(tools, allowed, unrendered)를 더 낸다")
+    s.add_argument("--granted", action="append", nargs="*", default=None,
+                   help="실제로 줄 허용 규칙들 (--format claude와 함께. allowed와 글자 그대로 견준다. 여러 번 주면 합친다)")
     args = p.parse_args(argv)
     try:
+        need_work = not (args.cmd == "needs" and args.stage == "plan")  # 계획은 작업 폴더를 만드는 단계다
         out = {"baseline": cmd_baseline, "check": cmd_check, "done": cmd_done,
                "review": cmd_review, "preflight": cmd_preflight,
-               "setup-fix": cmd_setup_fix}[args.cmd](Ctx(args), args)
+               "setup-fix": cmd_setup_fix, "needs": cmd_needs}[args.cmd](Ctx(args, need_work), args)
     except Stop as e:
         out = e.out
     print(json.dumps(out, ensure_ascii=False))
