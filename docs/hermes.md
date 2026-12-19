@@ -39,7 +39,7 @@ claude-account run <계정> --resume <세션 번호> --plugin-dir <hb> --permiss
 세션을 띄우기 전에, 띄울 단계(개발은 할 일 하나)의 목록을 `needs`로 받는다.
 
 ```
-<파이썬> <hb>/bin/hb.py --repo <제품 저장소> needs --work <작업 이름> --stage plan|dev|eval|review [--task <번호>] [--commit-message <글>] --format claude [--granted <규칙> ...]
+<파이썬> <hb>/bin/hb.py --repo <제품 저장소> needs --work <작업 이름> --stage plan|dev|eval|review [--task <번호>] [--branch <이름>] [--commit-message <글>] --format claude [--granted <규칙> ...]
 ```
 
 `--format claude`를 주면 출력의 마지막 줄(JSON 한 줄)에 세 칸이 더 나온다. `tools`(쓸 도구 이름)는 `--tools`에, `allowed`(허용 규칙)는 `--allowedTools`에 넣는다. `unrendered`는 규칙으로 적지 못한 항목과 그 이유다. `needs`는 검사를 돌리지 않고 아무것도 만들거나 고치지 않는다.
@@ -68,8 +68,8 @@ claude-account run <계정> --resume <세션 번호> --plugin-dir <hb> --permiss
 ### `unrendered` 항목
 
 - `unrendered` 항목을 띄우는 쪽이 손으로 규칙처럼 적어 `--granted`에 더하면 `extra`로 멈춘다. `unrendered`가 남아 있어도 받은 규칙이 `allowed`와 꼭 맞으면 `ok`이므로(적지 못한 항목의 수는 `summary`에 있다), `ok`여도 `unrendered`를 본다.
-- 입력을 고쳐 `needs`를 다시 부르면 규칙으로 나오는 것이 셋 있다. 할 일별 커밋에서 커밋 메시지를 받지 못한 경우에는 `--commit-message <글>`을 준다. 커밋 메시지에 닫는 괄호가 든 경우에는 괄호를 넣지 않는다. `-`로 시작하는 메시지는 `--commit-message=<글>` 꼴로 준다. 글롭이 든 `allowed_files`는 `tasks.json`에 파일 이름을 그대로 적는다(계획 단계의 일이고, 승인된 범위가 바뀌면 다시 승인받는다).
-- 값의 자리가 든 명령과 평가의 `:(exclude)`는 고칠 입력이 없어 `unrendered`로 남는다(아래 "알려진 한계").
+- 입력을 고쳐 `needs`를 다시 부르면 규칙으로 나오는 것이 다섯 있다. 계획의 작업 브랜치 만들기(`git switch -c <작업 브랜치>`)는 `--branch <이름>`으로 브랜치 이름을 준다(계획 단계에서만 줄 수 있다). 계획·평가·검수 단계의 커밋은 `--commit-message <글>`을 준다. 할 일별 커밋에서 커밋 메시지를 받지 못한 경우에는 `--commit-message <글>`을 준다. 커밋 메시지에 닫는 괄호가 든 경우에는 괄호를 넣지 않는다. `-`로 시작하는 메시지는 `--commit-message=<글>` 꼴로 준다. 글롭이 든 `allowed_files`는 `tasks.json`에 파일 이름을 그대로 적는다(계획 단계의 일이고, 승인된 범위가 바뀌면 다시 승인받는다).
+- 값의 자리가 든 명령(계획의 작업 브랜치 만들기, 계획·평가·검수 단계의 커밋)은 값을 주지 않으면 `unrendered`로 남는다(아래 "알려진 한계"). `--branch`와 `--commit-message`로 값을 주었을 때 나오는 규칙은 새 꼴이 아니고, 위 "확인된 표기"에 이미 있는 `Bash(...)` 꼴이다.
 
 ## Hermes가 직접 지휘할 때
 
@@ -140,7 +140,8 @@ hb의 단계 문서(`<hb>/skills/*/SKILL.md`)는 몇 군데가 Claude Code의 �
 Claude Code 세션을 실행 옵션으로 띄울 때의 것이다.
 
 - 재개한 세션(`--resume`)에서 쓰기가 거부된 일이 있었고 원인은 확인하지 못했다. 도구는 쓸 수 있는 것으로 나타났는데 쓰기 호출이 거부됐다. 그때는 따로 만든 작업본과 새 세션으로 옮겼고, 새 세션에서는 쓰기가 됐다.
-- 값의 자리가 든 명령은 `unrendered`로 남는다: 계획의 `git switch -c <작업 브랜치>`, 평가의 `git diff <시작 커밋> <평가 대상 커밋> …`, 검수의 `review --since <마지막 평가의 대상 커밋>`, 계획·평가·검수 단계의 커밋(`<커밋 메시지>`). 평가의 `:(exclude)`도 닫는 괄호 때문에 `unrendered`다. 이 항목들의 권한을 `--granted` 대조를 꼭 맞게 지나게 줄 길은 만들지 않았다. 이 항목이 필요한 단계에서는 `unrendered`를 사용자에게 보이고 사람이 정한 대로 한다.
+- 값의 자리가 든 명령은 값을 주지 않으면 `unrendered`로 남는다: 계획의 `git switch -c <작업 브랜치>`, 계획·평가·검수 단계의 커밋(`<커밋 메시지>`). `needs`에 `--branch <이름>`과 `--commit-message <글>`로 값을 주면 규칙으로 나온다. 평가의 변경 비교와 검수의 `--since` 값은 명령에서 없어졌다: 평가는 `changes` 명령으로 변경 기록을 받고, 검수 명령은 `--since` 없이 부른다. 값을 주지 않아 `unrendered`가 남은 단계에서는 지금처럼 `unrendered`를 사용자에게 보이고 사람이 정한 대로 한다.
+- `needs` 목록에 없는 명령이 남아 있다. 개발 문서의 "테스트 정정"과 준비 데이터 정정의 바탕 갈래에서 쓰는 명령(`git checkout HEAD -- …`, 구현을 `logs/`로 빼 두기, `setup-fix --baseline`과 그 커밋)은 `needs` 목록에 없어 허용 규칙이 나오지 않는다. `--since <커밋>`을 직접 주는 검수 명령도 규칙이 없다(검수는 `--since`를 주지 않는 길을 쓴다).
 - 글자 그대로의 대괄호가 든 경로(`app/[id]/page.tsx` 같은)는 이제 규칙으로 나가지 않고 `unrendered`다. 규칙의 경로에서는 대괄호가 글자 묶음으로 읽혀 그 파일을 가리키지 않기 때문이다. 이름 자체에 대괄호가 있으므로 파일 이름을 그대로 적어도 `unrendered`로 남는다. 그래서 그 파일을 고치는 할 일을 실행 옵션(`dontAsk`)으로 띄우면 그 파일의 쓰기는 거부된다.
 - 보호 경로(`.git`, `.claude`, `.vscode`, `.husky` 등과 `--plugin-dir`로 붙인 폴더)의 쓰기는 `dontAsk`에서 허용 규칙이 있어도 거부된다(공식 문서로 확인했고 시험하지 않았다). 하네스 자체를 고칠 때 고치는 작업본이 `--plugin-dir`로 붙인 폴더와 같으면 쓰기가 거부된다.
 - 빈칸이 든 경로의 규칙은 허용됐다(전달받은 실측. 맨 위 파일이었는지 깊은 경로였는지는 받지 못했다). 맨 위 파일의 빈칸은 격리 시험에서 `Edit(/a b.py)`로 다시 보았다(위 "확인된 표기"). 예전 꼴 `Edit(./<이름>)`이 아래 폴더의 같은 이름 파일까지 맞는 것도 위 "확인된 표기"에 있다.
