@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """hb: 검사를 직접 돌려 판정하고 기록하는 작은 프로그램.
 
-명령은 일곱이다.
+명령은 여덟이다.
   needs     필요 권한 목록. 단계마다 누가, 무엇을(쓰기, 실행, 보조 AI 부르기), 어디에 또는 어떤 명령으로, 왜 필요한지를 낸다.
             검사를 돌리지 않고, 아무것도 만들거나 고치지 않는다. 계획 단계는 작업 폴더가 없어도 낸다.
             개발 단계에 --task 를 주면 그 할 일 하나의 목록을 역할별로 낸다(지휘와 구현자. 검토자는 항목이 없다).
@@ -20,6 +20,9 @@
             인정되면 기록(baseline.setup_fix)과 변경 기록만 남긴다. 판정의 "원래 깨져 있던 것"은 그대로다.
   review    검수 검사. 할 일이 모두 완료됐고, 평가 뒤에 바뀐 것이 관리 기록뿐이고, 바탕 검사 뒤에 바뀐 파일이
             할 일들의 허락된 파일 안이고, 전체 검사를 새로 돌려 새로 깨진 것이 없고 할 일마다의 테스트가 통과하는지 본다.
+  changes   평가가 읽을 변경 기록. 시작 커밋(바탕 검사 커밋)부터 지금 커밋까지 작업 폴더 밖에서 커밋으로 바뀐 것을
+            logs/changes-<지금 커밋 앞 12자>.diff.log 에 바이트 그대로 쓴다. 검사를 돌리지 않고, state.json과 checks/를
+            만들거나 고치지 않는다. 커밋되지 않은 변경이 있거나 시작 커밋에서 이어지지 않으면 쓰지 않고 멈춘다.
 
 판정은 테스트 도구가 낸 보고서 파일의 테스트 항목을 이름으로 읽어서 한다.
 합계 숫자, 종료 코드, 화면 출력은 읽지 않는다. 뜻이나 품질은 판단하지 않는다.
@@ -556,9 +559,47 @@ def cmd_baseline(ctx, args):
             "summary": "바탕 검사 끝. 테스트 %d개, 원래 깨져 있던 것 %d건" % (len(cases), len(broken))}
 
 
-def check_red(ctx, state, task):
-    cases, record = run_check(ctx, task["id"] + "-red", task["check_args"])
+def known_broken(state, task_id=None):
+    """고친 것을 뺀 "원래 깨져 있던 것". 완료된 할 일들과 지금 할 일(task_id)의 실패 확인 기록에 남은 repairs를 뺀다."""
     known = set(state["baseline"]["broken"])
+    for tid, entry in state.get("tasks", {}).items():
+        if entry.get("done") or tid == task_id:
+            known -= set((entry.get("red") or {}).get("repairs") or [])
+    return known
+
+
+def task_repairs(state, task):
+    """할 일이 고칠 원래 깨진 테스트의 이름(정렬, 한 번씩). 없거나 빈 목록이면 빈 목록. 틀리면 테스트를 돌리기 전에 멈춘다."""
+    if "repairs" not in task or task["repairs"] == []:
+        return []
+    repairs = task["repairs"]
+    if not isinstance(repairs, list):
+        raise Stop("stop", "할 일의 repairs가 문자열 목록이 아님", tests=[json.dumps(repairs, ensure_ascii=False)])
+    bad = [r if isinstance(r, str) else json.dumps(r, ensure_ascii=False)
+           for r in repairs if not isinstance(r, str) or not r]
+    if bad:
+        raise Stop("stop", "할 일의 repairs에 문자열이 아니거나 빈 이름이 있음", tests=bad)
+    repairs = sorted(set(repairs))
+    if task["kind"] != "bug":
+        raise Stop("stop", "repairs는 버그(bug) 할 일에만 적을 수 있음", tests=repairs)
+    was_broken = set(state["baseline"]["broken"])
+    unknown = [r for r in repairs if r not in was_broken]
+    if unknown:
+        raise Stop("stop", "repairs에 바탕 검사에서 깨져 있지 않던 테스트가 있음", tests=unknown)
+    return repairs
+
+
+def check_red(ctx, state, task):
+    repairs = task_repairs(state, task)
+    cases, record = run_check(ctx, task["id"] + "-red", task["check_args"])
+    if repairs:  # 고친다던 테스트는 이번 실행에서 본문 실패여야 한다(없음, 통과, 건너뜀, 오류, 가져오기·문법 오류는 아님)
+        body_failed = {c[0] for c in cases if c[1] == "failure" and not is_load_error(c)}
+        not_failing = [r for r in repairs if r not in body_failed]
+        if not_failing:
+            raise Stop("stop", "repairs의 테스트가 이번 실행에서 본문 실패가 아님. 고칠 테스트는 본문에서 실패하고 있어야 함",
+                       tests=not_failing, record=record)
+    known = set(state["baseline"]["broken"]) - set(repairs)
+    known_failed = sorted(c[0] for c in cases if c[0] in known and c[1] in ("failure", "error"))
     cases = [c for c in cases if c[0] not in known]  # 원래 깨져 있던 것은 이 할 일의 실패로 치지 않는다
     kinds = [c[1] for c in cases]
     if "error" in kinds:
@@ -567,7 +608,8 @@ def check_red(ctx, state, task):
         raise Stop("stop", "고른 테스트가 전부 건너뜀", record=record)
     failed = [c for c in cases if c[1] == "failure"]
     if not failed:
-        raise Stop("stop", "실패한 테스트가 없음. 구현 전에는 실패해야 함", record=record)
+        extra = {"known_failed": known_failed} if known_failed else {}
+        raise Stop("stop", "실패한 테스트가 없음. 구현 전에는 실패해야 함", record=record, **extra)
     setup = [c[0] for c in failed if c[2].startswith(SETUP_ERRORS)]
     if setup:
         raise Stop("stop", "가져오기나 문법 오류로 실패함. 준비 단계 오류는 실패 확인으로 인정하지 않음",
@@ -581,6 +623,8 @@ def check_red(ctx, state, task):
         "test_fp": test_fingerprint(ctx, task["check_args"]),
         "failed": sorted(c[0] for c in failed), "record": record, "at": now(),
     }, "red_history": history}
+    if repairs:  # 없으면 칸을 만들지 않는다(기존 기록 모양 유지)
+        new["red"]["repairs"] = repairs
     if "setup_fixes" in old:  # 앞 준비 데이터 정정은 기록으로만 남는다(새 실패 확인의 근거가 아님)
         new["setup_fixes"] = old["setup_fixes"]
     state["tasks"][task["id"]] = new
@@ -614,7 +658,7 @@ def check_green(ctx, state, task):
         raise Stop("stop", "실패 확인 때 실패했던 테스트가 아직 통과하지 않음", tests=still, record=rec_task)
     cases, rec_full = run_check(ctx, task["id"] + "-green-full", ctx.contract["full_args"])
     now_broken = set(broken_ids(cases))
-    known = set(state["baseline"]["broken"])
+    known = known_broken(state, task["id"])  # 고친 테스트는 다시 깨지면 새로 깨진 것이다
     new_broken = sorted(now_broken - known)
     if new_broken:
         raise Stop("stop", "새로 깨진 테스트가 있음", new_broken=new_broken, record=rec_full)
@@ -888,6 +932,21 @@ def is_ancestor(repo, older, newer):
                           cwd=repo, capture_output=True).returncode == 0
 
 
+def eval_target(ctx):
+    """평가 대상 커밋(40자): 작업 폴더 바로 아래의 eval-*.md를 마지막으로 바꾼 커밋의 첫 부모. 없으면 None.
+
+    커밋된 것만 본다 (HEAD의 기록). 작업 이름에 든 글자는 글롭으로 읽히지 않게 역슬래시로 막고,
+    :(glob)에서는 *가 /를 넘지 않으므로 작업 폴더 바로 아래의 파일만 잡힌다.
+    """
+    literal = "".join("\\" + c if c in "\\*?[" else c for c in ctx.work_rel)
+    commit = git(ctx.repo, "rev-list", "-1", "HEAD", "--", ":(glob)" + literal + "/eval-*.md").strip()
+    if not commit:
+        return None
+    parent = subprocess.run(["git", "rev-parse", "--verify", "--quiet", commit + "^1^{commit}"],
+                            cwd=ctx.repo, capture_output=True, text=True).stdout.strip()
+    return parent or None
+
+
 def cmd_review(ctx, args):
     """검수 검사. 오래 걸리는 전체 검사는 다른 조건을 모두 본 뒤에 돌린다."""
     state = ctx.state()
@@ -902,11 +961,17 @@ def cmd_review(ctx, args):
     if not_done:
         raise Stop("stop", "끝나지 않은 할 일이 있음", tasks=not_done)
     base = state["baseline"]["head"]
-    since = "" if args.since.startswith("-") else subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", args.since + "^{commit}"],
+    given = args.since
+    if given is None:  # 주지 않았으면 평가 기록 커밋에서 정한다
+        given = eval_target(ctx)
+        if given is None:
+            raise Stop("stop", "평가 대상 커밋을 정할 수 없음 (커밋된 평가 기록 eval-*.md가 없거나 "
+                               "그 커밋에 부모가 없음). `--since`로 줘야 함")
+    since = "" if given.startswith("-") else subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", given + "^{commit}"],
         cwd=ctx.repo, capture_output=True, text=True).stdout.strip()
     if not since:
-        raise Stop("stop", "평가 대상 커밋을 찾을 수 없음: " + args.since)
+        raise Stop("stop", "평가 대상 커밋을 찾을 수 없음: " + given)
     if not is_ancestor(ctx.repo, base, since) or not is_ancestor(ctx.repo, since, "HEAD"):
         raise Stop("stop", "바탕 검사 커밋 → 평가 대상 커밋 → 지금 커밋으로 이어지지 않음")
     after = git(ctx.repo, "diff", "--name-only", "-z", "--no-renames", since, "HEAD").split("\0")
@@ -922,7 +987,7 @@ def cmd_review(ctx, args):
     cases, record = run_check(ctx, "review-full", ctx.contract["full_args"])
     if changed(ctx) or git(ctx.repo, "rev-parse", "HEAD").strip() != head:
         raise Stop("stop", "검사하는 동안 파일이나 커밋이 바뀜", record=record)
-    known = set(state["baseline"]["broken"])
+    known = known_broken(state)  # 고친 테스트는 다시 깨지면 새로 깨진 것이다
     now_broken = set(broken_ids(cases))
     new_broken = sorted(now_broken - known)
     if new_broken:
@@ -948,15 +1013,43 @@ def cmd_review(ctx, args):
             "tasks": {t["id"]: {"criteria": t.get("criteria", []), "tests": proof[t["id"]]} for t in tasks}}
 
 
+def cmd_changes(ctx, args):
+    """평가가 읽을 변경 기록: 시작 커밋부터 지금 커밋까지 작업 폴더 밖에서 바뀐 것을 logs/에 쓴다.
+
+    검사를 돌리지 않고, state.json과 checks/를 만들거나 고치지 않는다. 멈출 때는 변경 기록 파일을 쓰지 않는다.
+    """
+    base = ctx.state()["baseline"]["head"]
+    problem = logs_not_ignored(ctx)
+    if problem:
+        raise Stop("stop", problem)
+    dirty = changed(ctx)
+    if dirty:
+        raise Stop("stop", "작업 폴더 밖에 커밋되지 않은 변경이 있음. 변경 기록은 커밋된 것으로만 씀", dirty=dirty)
+    head = git(ctx.repo, "rev-parse", "HEAD").strip()
+    if not is_ancestor(ctx.repo, base, head):
+        raise Stop("stop", "바탕 검사 커밋이 지금 커밋의 조상이 아님 (바탕 검사 커밋에서 이어지지 않음)")
+    paths = committed_since(ctx, base)
+    body = b""
+    if paths:  # 경로가 없으면 빈 파일 (경로 없이 부르면 작업 폴더의 변경까지 나온다)
+        r = subprocess.run(["git", "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-renames",
+                            base, head, "--", *paths], cwd=ctx.repo, capture_output=True)
+        if r.returncode != 0:
+            raise Stop("stop", "git 명령이 실패함: git diff")
+        body = r.stdout
+    diff = "logs/changes-%s.diff.log" % head[:12]
+    os.makedirs(os.path.join(ctx.work, "logs"), exist_ok=True)
+    with open(os.path.join(ctx.work, diff), "wb") as f:  # 바이트 그대로 (UTF-8이 아닌 파일도)
+        f.write(body)
+    return {"verdict": "ok", "base": base, "head": head, "paths": paths, "diff": diff,
+            "summary": "시작 커밋부터 지금 커밋까지 작업 폴더 밖에서 바뀐 파일 %d개. 변경 기록: %s" % (len(paths), diff)}
+
+
 # --- 필요 권한 목록 ---
 STAGES = {"plan": "계획 단계", "dev": "개발 단계를 시작할 때", "eval": "평가 단계", "review": "검수 단계"}
-# 부를 때 정해지는 값의 자리. 목록은 검사 기록에 기대지 않으므로 브랜치, 커밋 메시지, 커밋을 모두 자리로만 낸다
-# (할 일별 목록의 커밋만, --commit-message로 글을 받으면 자리 대신 그 글을 낸다)
+# 부를 때 정해지는 값의 자리. 목록은 검사 기록에 기대지 않으므로 브랜치와 커밋 메시지를 스스로 정하지 않는다
+# (--commit-message, 계획 단계의 --branch로 값을 받으면 자리 대신 그 값을 낸다)
 BRANCH_SLOT = "<작업 브랜치>"
 COMMIT_MESSAGE_SLOT = "<커밋 메시지>"
-BASE_COMMIT_SLOT = "<시작 커밋>"
-EVAL_COMMIT_SLOT = "<평가 대상 커밋>"
-SINCE_COMMIT_SLOT = "<마지막 평가의 대상 커밋>"
 # 작업 이름과 할 일 번호에 들면 안 되는 글자. 경로를 가르는 글자와, git add가 여러 폴더로 푸는 글롭 글자
 WORK_NAME_BAD_CHARS = "/\\*?["
 # 실행 항목의 안쪽 칸. 목록이 구조로 낸 파이프와 리디렉션(부분 명령들, 받는 파일)을 담고, 출력하지 않는다
@@ -1023,9 +1116,9 @@ def needs_plan(ctx, args):
         need_write(ctx, "INDEX.md", "진행표에 상태와 승인 기록을 적음"),
         need_write(ctx, "tasks.json", "할 일 목록을 씀"),
         need_write(ctx, "tasks/*.md", "할 일 본문을 씀"),
-        need_run(["git", "switch", "-c", BRANCH_SLOT], "지금 있는 브랜치에서 작업 브랜치를 만듦"),
+        need_run(["git", "switch", "-c", args.branch or BRANCH_SLOT], "지금 있는 브랜치에서 작업 브랜치를 만듦"),
         need_run(["git", "add", ctx.work_rel], "작업 폴더의 파일만 올림"),
-        need_run(["git", "commit", "-m", COMMIT_MESSAGE_SLOT], "작업 폴더의 첫 커밋"),
+        need_run(["git", "commit", "-m", args.commit_message or COMMIT_MESSAGE_SLOT], "작업 폴더의 첫 커밋"),
         need_run(hb_call(ctx, args, "preflight"), "개발할 환경을 확인함 (검사를 돌리지 않음)"),
     ]
 
@@ -1185,13 +1278,13 @@ def needs_task(ctx, args):
     ]
 
 
-def needs_added_tasks_and_commit(ctx):
+def needs_added_tasks_and_commit(ctx, args):
     """평가와 검수가 함께 하는 것: 할 일을 더할 때의 파일 쓰기, 작업 폴더만 올려 커밋하기."""
     return [
         need_write(ctx, "tasks.json", "할 일을 더할 때 할 일 목록에 다음 번호로 더함"),
         need_write(ctx, "tasks/*.md", "할 일을 더할 때 그 할 일의 본문을 씀"),
         need_run(["git", "add", ctx.work_rel], "작업 폴더만 올림"),
-        need_run(["git", "commit", "-m", COMMIT_MESSAGE_SLOT], "작업 폴더만 커밋함"),
+        need_run(["git", "commit", "-m", args.commit_message or COMMIT_MESSAGE_SLOT], "작업 폴더만 커밋함"),
     ]
 
 
@@ -1201,20 +1294,20 @@ def needs_eval(ctx, args):
         need_write(ctx, "INDEX.md", "진행표에 평가 번호와 결과를 적음"),
         need_run(["git", "status", "--porcelain"], "작업 폴더 밖의 변경이 없는지 봄 (시작할 때와 마무리 때)"),
         need_run(["git", "rev-parse", "HEAD"], "평가 대상 커밋을 적고 마무리 때 그대로인지 봄"),
-        need_run(["git", "diff", BASE_COMMIT_SLOT, EVAL_COMMIT_SLOT, "--", ".", ":(exclude)" + ctx.work_rel],
-                 "시작 커밋부터 평가 대상 커밋까지 바뀐 것을 읽음 (작업 폴더는 뺌)"),
-    ] + needs_added_tasks_and_commit(ctx)
+        need_run(hb_call(ctx, args, "changes"),
+                 "시작 커밋부터 평가 대상 커밋까지 바뀐 것을 logs/의 변경 기록으로 받아 읽음 (작업 폴더는 뺌)"),
+    ] + needs_added_tasks_and_commit(ctx, args)
 
 
 def needs_review(ctx, args):
     return [
         need_write(ctx, "review-*.md", "검수 기록을 씀 (번호는 이전 검수 다음 번호)"),
         need_write(ctx, "INDEX.md", "진행표에 검수 번호와 결과를 적음"),
-        need_run(hb_call(ctx, args, "review", "--since", SINCE_COMMIT_SLOT),
-                 "프로그램 검수 검사 (전체 검사를 다시 돌림)"),
+        need_run(hb_call(ctx, args, "review"),
+                 "프로그램 검수 검사 (전체 검사를 다시 돌림. 평가 대상 커밋은 프로그램이 평가 기록 커밋에서 정함)"),
         need_run(["git", "rev-parse", "HEAD"], "대조 앞뒤로 커밋이 그대로인지 봄"),
         need_run(["git", "status", "--porcelain"], "대조 앞뒤로 변경 상태가 그대로인지 봄"),
-    ] + needs_added_tasks_and_commit(ctx)
+    ] + needs_added_tasks_and_commit(ctx, args)
 
 
 NEEDS = {"plan": needs_plan, "dev": needs_dev, "eval": needs_eval, "review": needs_review}
@@ -1222,7 +1315,7 @@ NEEDS = {"plan": needs_plan, "dev": needs_dev, "eval": needs_eval, "review": nee
 
 # --- Claude Code 실행 옵션 표기 (--format claude) ---
 # 부를 때 정해지는 값의 자리 글자들. 이 글자가 든 명령은 실제로 부를 명령과 글자가 달라 규칙으로 적지 않는다
-SLOTS = (BRANCH_SLOT, COMMIT_MESSAGE_SLOT, BASE_COMMIT_SLOT, EVAL_COMMIT_SLOT, SINCE_COMMIT_SLOT)
+SLOTS = (BRANCH_SLOT, COMMIT_MESSAGE_SLOT)
 # 글자와 숫자 말고, 명령의 낱말에 그대로 적어도 되는 글자
 RULE_SAFE_PUNCT = "_-./:=@%+,"
 RULE_GLOB_CHARS = "*?["
@@ -1395,6 +1488,13 @@ def cmd_needs(ctx, args):
         raise Stop("stop", "--task는 개발 단계(--stage dev)에서만 줄 수 있음")
     if args.granted is not None and args.format != "claude":  # 규칙을 하나도 주지 않은 --granted도 준 것이다
         raise Stop("stop", "--granted는 --format claude와 함께만 줄 수 있음")
+    if args.branch is not None:  # 빈 이름도 준 것이다
+        if args.stage != "plan":
+            raise Stop("stop", "--branch는 계획 단계(--stage plan)에서만 줄 수 있음")
+        if not args.branch:
+            raise Stop("stop", "--branch의 이름이 비어 있음")
+        if args.branch.startswith("-"):  # git switch -c가 옵션으로 읽는다
+            raise Stop("stop", "--branch의 이름이 -로 시작함: " + args.branch)
     entries = NEEDS[args.stage](ctx, args)
     kinds = [e["kind"] for e in entries]
     summary = "%s의 필요 권한 %d건: 쓰기 %d, 실행 %d" % (
@@ -1434,11 +1534,14 @@ def main(argv=None):
         if name == "baseline":
             s.add_argument("--tool", default="claude-code", help="어느 도구로 하는지 (기록용)")
         elif name == "review":
-            s.add_argument("--since", required=True, help="마지막 평가의 대상 커밋")
+            s.add_argument("--since", default=None,
+                           help="마지막 평가의 대상 커밋 (주지 않으면 평가 기록 eval-*.md를 마지막으로 바꾼 커밋의 첫 부모)")
         else:
             s.add_argument("--task", required=True, help="할 일 번호")
         if name == "check":
             s.add_argument("--phase", required=True, choices=("red", "green"))
+    s = sub.add_parser("changes")
+    s.add_argument("--work", required=True, help="작업 이름")
     s = sub.add_parser("preflight")
     s.add_argument("--work", required=True, help="작업 이름")
     s.add_argument("--task", default=None, help="할 일 번호 (주면 그 할 일의 통과 기록과 범위를 본다)")
@@ -1455,7 +1558,11 @@ def main(argv=None):
     s.add_argument("--work", required=True, help="작업 이름")
     s.add_argument("--stage", required=True, choices=tuple(STAGES), help="어느 단계의 목록인지")
     s.add_argument("--task", default=None, help="할 일 번호 (개발 단계에서만. 주면 그 할 일 하나의 목록을 낸다)")
-    s.add_argument("--commit-message", default=None, help="그 할 일의 커밋 메시지 (--task와 함께 줄 때만 쓰인다)")
+    s.add_argument("--commit-message", default=None,
+                   help="커밋 메시지 (계획·평가·검수 단계의 커밋과, --task를 준 할 일의 커밋에 쓰인다. "
+                        "주지 않으면 자리 글자가 남는다)")
+    s.add_argument("--branch", default=None,
+                   help="만들 작업 브랜치의 이름 (계획 단계에서만. 주지 않으면 자리 글자가 남는다)")
     s.add_argument("--format", default=None, choices=("claude",),
                    help="claude면 Claude Code 실행 옵션에 넣을 글자(tools, allowed, unrendered)를 더 낸다")
     s.add_argument("--granted", action="append", nargs="*", default=None,
@@ -1464,7 +1571,7 @@ def main(argv=None):
     try:
         need_work = not (args.cmd == "needs" and args.stage == "plan")  # 계획은 작업 폴더를 만드는 단계다
         out = {"baseline": cmd_baseline, "check": cmd_check, "done": cmd_done,
-               "review": cmd_review, "preflight": cmd_preflight,
+               "review": cmd_review, "preflight": cmd_preflight, "changes": cmd_changes,
                "setup-fix": cmd_setup_fix, "needs": cmd_needs}[args.cmd](Ctx(args, need_work), args)
     except Stop as e:
         out = e.out

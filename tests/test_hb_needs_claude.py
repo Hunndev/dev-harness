@@ -584,10 +584,18 @@ class NeedsClaudeFormatCase(NeedsClaudeBase):
             "Edit(./.harness/artifacts/work/w1/eval-*.md)", INDEX_RULE,
             WORK_EDITS["tasks.json"], WORK_EDITS["tasks"],
             "Bash(git status --porcelain)", "Bash(git rev-parse HEAD)", ADD_WORK_RULE,
+            self.hb_rule("changes --work w1"),
         ])
-        diff = ["git", "diff", "<시작 커밋>", "<평가 대상 커밋>", "--", ".", ":(exclude)" + WORK_DIR]
-        self.assertSame(self.unrendered_targets(out), [diff, ["git", "commit", "-m", "<커밋 메시지>"]])
-        self.assertUnrendered(out, diff, "닫는 괄호")
+        # 변경 비교는 changes 명령 하나다. 커밋 번호의 자리도 닫는 괄호도 없어 규칙 하나가 된다 (unrendered에 남는 것은 커밋뿐이다)
+        targets = [e["target"] for e in out["entries"]]
+        self.assertIn(self.hb_words("changes"), targets)
+        self.assertEqual([t for t in targets if isinstance(t, list) and t[:2] == ["git", "diff"]], [])
+        self.assertSame(self.unrendered_targets(out), [["git", "commit", "-m", "<커밋 메시지>"]])
+        self.assertEqual(self.rules_with(out, " changes "), [self.hb_rule("changes --work w1")])
+        for item in out["unrendered"]:
+            words = item["target"] if isinstance(item["target"], list) else [item["target"]]
+            for text in ("<시작 커밋>", "<평가 대상 커밋>", "exclude"):
+                self.assertEqual([w for w in words if text in w], [], item)
         self.assertNoRuleWith(out, "git diff")
         self.assertNoRuleWith(out, "git commit")
         self.assertNoRuleWith(out, "exclude")
@@ -598,21 +606,29 @@ class NeedsClaudeFormatCase(NeedsClaudeBase):
             "Edit(./.harness/artifacts/work/w1/review-*.md)", INDEX_RULE,
             WORK_EDITS["tasks.json"], WORK_EDITS["tasks"],
             "Bash(git rev-parse HEAD)", "Bash(git status --porcelain)", ADD_WORK_RULE,
+            self.hb_rule("review --work w1"),
         ])
-        review = self.hb_words("review", "--since", "<마지막 평가의 대상 커밋>")
-        self.assertSame(self.unrendered_targets(out), [review, ["git", "commit", "-m", "<커밋 메시지>"]])
-        self.assertNoRuleWith(out, " review ")
+        # 검수 명령에는 --since도 값의 자리도 없어 규칙 하나가 된다 (unrendered에 남는 것은 커밋뿐이다)
+        self.assertIn(self.hb_words("review"), [e["target"] for e in out["entries"]])
+        self.assertSame(self.unrendered_targets(out), [["git", "commit", "-m", "<커밋 메시지>"]])
+        self.assertEqual(self.rules_with(out, " review "), [self.hb_rule("review --work w1")])
         self.assertNoRuleWith(out, "--since")
         self.assertNoRuleWith(out, "git commit")
 
     def test_c5_no_rule_in_any_stage_has_a_slot_text(self):
         for stage, args in self.STAGE_CALLS:
             out = self.claude(stage, *args)
-            for slot in ("<작업 브랜치>", "<커밋 메시지>", "<시작 커밋>", "<평가 대상 커밋>", "<마지막 평가의 대상 커밋>"):
+            for slot in ("<작업 브랜치>", "<커밋 메시지>"):
                 self.assertNoRuleWith(out, slot)
                 holders = [e for e in out["entries"] if e["kind"] == "run" and slot in e["target"]]
                 for entry in holders:  # 자리 글자가 든 항목은 missing 칸이 없어도 unrendered다
                     self.assertUnrendered(out, entry["target"])
+            # 검수 명령의 자리(<마지막 평가의 대상 커밋>)와 변경 비교의 두 자리(<시작 커밋>, <평가 대상 커밋>)는 없어졌다.
+            # 어느 단계의 목록에도 규칙에도 남지 않는다
+            for gone in ("<마지막 평가의 대상 커밋>", "<시작 커밋>", "<평가 대상 커밋>"):
+                self.assertNoRuleWith(out, gone)
+                self.assertEqual([e["target"] for e in out["entries"] if e["kind"] == "run" and gone in e["target"]],
+                                 [], (stage, args, gone))
 
     def test_c5_task_rules_with_commit_message_are_exactly_the_rules_of_that_task(self):
         out = self.task_claude("01", "--commit-message", MESSAGE)

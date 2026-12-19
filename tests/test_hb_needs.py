@@ -52,7 +52,7 @@ KINDS = ("write", "run", "agent", "skill")
 ENTRY_KEYS = ("who", "kind", "target", "why")
 STAGES = ("plan", "dev", "eval", "review")
 
-HB_COMMANDS = ("preflight", "baseline", "check", "done", "setup-fix", "review", "needs")
+HB_COMMANDS = ("preflight", "baseline", "check", "done", "setup-fix", "review", "needs", "changes")
 # 저장소를 바꾸지 않는 git 명령
 GIT_READ = ("status", "rev-parse", "diff", "log", "show", "ls-files", "ls-tree", "cat-file", "blame", "grep",
             "check-ignore", "merge-base", "rev-list", "describe", "shortlog")
@@ -374,16 +374,21 @@ class NeedsCase(unittest.TestCase):
         targets = self.run_targets(entries)
         self.assertIn(["git", "status", "--porcelain"], targets, entries)
         self.assertIn(["git", "rev-parse", "HEAD"], targets, entries)
-        self.assertTrue([t for t in targets if t[:2] == ["git", "diff"]], entries)
+        # 변경 비교는 git diff가 아니라 changes 명령 하나다 (커밋 번호도 닫는 괄호도 없다)
+        changes = self.hb_runs(entries, "changes")
+        self.assertEqual(len(changes), 1, entries)
+        self.assertEqual(changes[0][-3:], ["changes", "--work", WORK], changes)
+        self.assertEqual([t for t in targets if t[:2] == ["git", "diff"]], [], entries)
         runs = self.run_labels(entries)
         self.assertIn("git-add-work", runs, entries)
         self.assertIn("git-commit", runs, entries)
-        self.assertEqual(runs, {"git-read", "git-add-work", "git-commit"}, entries)
+        self.assertEqual(runs, {"hb:changes", "git-read", "git-add-work", "git-commit"}, entries)
 
     def test_c3_eval_has_no_check_run_and_no_code_write(self):
         entries = self.entries("eval")
         for target in self.run_targets(entries):
-            self.assertIsNone(hb_command(target), target)  # 평가는 preflight도 돌리지 않는다
+            # 하네스 명령은 changes 말고는 없다 (평가는 preflight도 돌리지 않는다)
+            self.assertIn(hb_command(target), (None, "changes"), target)
             self.assertFalse([w for w in target if "pytest" in w], target)
         for target in self.write_targets(entries):
             self.assertTrue(inside(target, WORK_DIR), target)
@@ -391,9 +396,9 @@ class NeedsCase(unittest.TestCase):
         self.use_jest_contract()  # 계약의 테스트 명령이 따로 있는 저장소에서도 그 명령이 목록에 없다
         entries = self.entries("eval")
         for target in self.run_targets(entries):
-            self.assertIsNone(hb_command(target), target)
+            self.assertIn(hb_command(target), (None, "changes"), target)
             self.assertNotIn(JEST_COMMAND, target, target)
-        self.assertEqual(self.run_labels(entries), {"git-read", "git-add-work", "git-commit"}, entries)
+        self.assertEqual(self.run_labels(entries), {"hb:changes", "git-read", "git-add-work", "git-commit"}, entries)
 
     # --- C1, C3: 검수 ---
     def test_c1_review_lists_review_record_index_and_added_task_files(self):
@@ -413,11 +418,9 @@ class NeedsCase(unittest.TestCase):
         self.assertTrue(reviews, entries)
         for target in reviews:
             self.assertEqual(option(target, "--work"), WORK, target)
-            # --since 뒤에 값이 있어야 한다. 값의 글자(자리 표시인지 실제 커밋인지)는 여기서 정하지 않는다
-            since = option(target, "--since")
-            self.assertIsInstance(since, str, target)
-            self.assertTrue(since.strip(), target)
-            self.assertFalse(since.startswith("-"), target)  # 다음 옵션의 이름은 값이 아니다
+            # --since가 없다 (평가 대상 커밋은 프로그램이 평가 기록 커밋에서 정한다). 값의 자리도 남지 않는다
+            self.assertEqual([word for word in target if word.startswith("--since")], [], target)
+            self.assertEqual(target[-3:], ["review", "--work", WORK], target)
         targets = self.run_targets(entries)
         self.assertIn(["git", "status", "--porcelain"], targets, entries)
         self.assertIn(["git", "rev-parse", "HEAD"], targets, entries)

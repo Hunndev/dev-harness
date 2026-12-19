@@ -585,9 +585,13 @@ class HermesNeedsMapping(_Hermes, unittest.TestCase):
                              "글롭이 든 쓰기는 Edit(...) 규칙이라는 문장이 없음")
 
     def test_placeholder_commands_stay_unrendered(self):
-        # 진행표 "03": 값의 자리가 든 명령은 unrendered로 남는다
-        self.assert_together(units(self.text), [PLACE, UNRENDERED],
-                             "값의 자리가 든 명령은 unrendered로 남는다는 문장이 없음")
+        # 진행표 "03"을 repair-preflight가 고쳤다: 값의 자리가 든 명령은 값을 주지 않으면 unrendered로 남는다.
+        # 주는 법(--branch, --commit-message)이 같은 문단에 있어야 한다
+        keys = [PLACE, UNRENDERED, seq("주지 않으면 … 남…(한 문장, 이 순서)", r"주지\s*않으면", r"남"),
+                kw("--branch"), kw("--commit-message")]
+        self.assert_together(units(self.text), keys,
+                             "값의 자리가 든 명령은 값을 주지 않으면 unrendered로 남고, --branch와 --commit-message로 "
+                             "준다는 문장이 없음")
 
 
 class HermesHandoffNotes(_Hermes, unittest.TestCase):
@@ -616,10 +620,14 @@ class HermesHandoffNotes(_Hermes, unittest.TestCase):
                              "대괄호가 든 경로는 대조가 ok여도 실제 쓰기가 거부될 수 있다는 문장이 없음")
 
     def test_known_limit_placeholder_commands_are_decided_by_person(self):
-        # 진행표 "03": 값의 자리가 든 명령(계획·평가·검수 단계)은 unrendered로 남고, 대조를 꼭 맞게 지나게 줄 길을
-        # 이 작업이 만들지 않았으며 사람이 정한다. "알려진 한계" 절 안의 한 문단(항목)에 있어야 한다
-        self.assert_together(units(self.limits), [UNRENDERED, PLACE, kw("사람")],
-                             "'알려진 한계' 절에 값의 자리가 든 명령은 unrendered로 남고 사람이 정한다는 한계가 없음")
+        # 진행표 "03"을 repair-preflight가 고쳤다: 값의 자리가 든 명령(계획의 브랜치, 계획·평가·검수 단계의 커밋)은
+        # 값을 주지 않으면 unrendered로 남고, --branch와 --commit-message로 주면 규칙으로 나온다. 남은 항목은 지금처럼
+        # 사람이 정한다. "알려진 한계" 절 안의 한 문단(항목)에 있어야 한다
+        keys = [UNRENDERED, PLACE, seq("주지 않으면 … 남…(한 문장, 이 순서)", r"주지\s*않으면", r"남"),
+                kw("--branch"), kw("--commit-message"), kw("사람")]
+        self.assert_together(units(self.limits), keys,
+                             "'알려진 한계' 절에 값의 자리가 든 명령은 값을 주지 않으면 unrendered로 남고(--branch, "
+                             "--commit-message로 준다) 사람이 정한다는 한계가 없음")
 
 
 # 지금 문서의 두 표를 알아보는 글자 (표는 자리만 옮기고 그대로 둔다)

@@ -495,11 +495,13 @@ class GlobUnchangedRulesCase(NeedsClaudeGlobBase):
         self.assertSame(evaluation["allowed"], [
             WORK_EVAL_RULE, INDEX_RULE, WORK_TASKS_JSON_RULE, WORK_TASKS_RULE,
             "Bash(git status --porcelain)", "Bash(git rev-parse HEAD)", ADD_WORK_RULE,
+            self.hb_rule("changes --work w1"),  # 변경 비교는 값도 닫는 괄호도 없는 changes 명령이라 규칙 하나가 된다
         ])
         review = self.stage("review")
         self.assertSame(review["allowed"], [
             WORK_REVIEW_RULE, INDEX_RULE, WORK_TASKS_JSON_RULE, WORK_TASKS_RULE,
             "Bash(git rev-parse HEAD)", "Bash(git status --porcelain)", ADD_WORK_RULE,
+            self.hb_rule("review --work w1"),  # 검수 명령에는 --since도 값의 자리도 없어 규칙 하나가 된다
         ])
         for label, out in (("plan", plan), ("eval", evaluation), ("review", review)):
             self.assertEqual(self.unrendered_targets(out, "write"), [], label)  # 쓰기는 모두 규칙이다
